@@ -1,27 +1,15 @@
 use std::net::{UdpSocket, TcpStream};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::thread;
 use std::time::Duration;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::str;
 
-const SERVER_IP: &str = "YOUR_PUBLIC_IP_HERE"; // IP of coordination server
+const SERVER_IP: &str = "158.178.203.109"; // IP of coordination server
 const SERVER_PORT: u16 = 5000;
 
 const MY_ID: &str = "A";
 const TARGET_ID: &str = "B";
-
-fn listen_udp(udp_sock: UdpSocket) {
-    let mut buf = [0u8; 2048];
-    loop {
-        match udp_sock.recv_from(&mut buf) {
-            Ok((amt, addr)) => {
-                let data = str::from_utf8(&buf[..amt]).unwrap_or("<invalid utf8>");
-                println!("Received from {}: {}", addr, data);
-            }
-            Err(e) => eprintln!("Error receiving: {}", e),
-        }
-    }
-}
 
 fn main() -> std::io::Result<()> {
     // Create UDP socket and bind to any available port
@@ -37,7 +25,7 @@ fn main() -> std::io::Result<()> {
     
     tcp.write_all(format!("{}\n", MY_ID).as_bytes())?;
 
-    thread::sleep(Duration::from_secs(5));
+    thread::sleep(Duration::from_secs(10));
     tcp.write_all(format!("GET {}\n", TARGET_ID).as_bytes())?;
     
     let bytes_read = tcp.read(&mut buf)?;
@@ -52,24 +40,51 @@ fn main() -> std::io::Result<()> {
 
     println!("Target: {} {}", target_ip, target_port);
 
-    // Clone UDP socket for listener thread
+    // Shared flag to indicate when to stop the chat
+    let is_running = Arc::new(AtomicBool::new(true));
+
+    // Clone UDP socket and running flag for listener thread
     let udp_clone = udp.try_clone()?;
+    let is_running_clone = Arc::clone(&is_running);
     thread::spawn(move || {
-        listen_udp(udp_clone);
+        let mut buf = [0u8; 2048];
+        while is_running_clone.load(Ordering::SeqCst) {
+            match udp_clone.recv_from(&mut buf) {
+                Ok((amt, addr)) => {
+                    let data = str::from_utf8(&buf[..amt]).unwrap_or("<invalid utf8>");
+                    println!("\n[Received from {}]: {}", addr, data);
+                    if data.trim() == "end" {
+                        println!("Chat ended by the other user.");
+                        is_running_clone.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                Err(e) => eprintln!("Error receiving: {}", e),
+            }
+        }
     });
 
-    // Send punch packets
-    for _ in 0..20 {
-        println!("Sending punch...");
-        udp.send_to(b"punch", format!("{}:{}", target_ip, target_port))?;
-        thread::sleep(Duration::from_millis(500));
+    println!("You can now send messages. Type your message and press Enter:");
+    println!("Type 'end' to terminate the chat.");
+
+    // Main thread handles sending messages
+    let target_addr = format!("{}:{}", target_ip, target_port);
+    let stdin = io::stdin();
+    while is_running.load(Ordering::SeqCst) {
+        let mut input = String::new();
+        stdin.read_line(&mut input)?;
+        let message = input.trim();
+        if message.is_empty() {
+            continue;
+        }
+        udp.send_to(message.as_bytes(), &target_addr)?;
+        println!("[Sent]: {}", message);
+        if message == "end" {
+            println!("You ended the chat.");
+            is_running.store(false, Ordering::SeqCst);
+            break;
+        }
     }
-
-    println!("Now sending message...");
-    udp.send_to(b"Hello from A!", format!("{}:{}", target_ip, target_port))?;
-
-    // Keep main thread alive to receive messages
-    thread::sleep(Duration::from_secs(5));
 
     Ok(())
 }
